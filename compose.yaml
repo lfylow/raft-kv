@@ -1,0 +1,24 @@
+x-node: &node
+  build: .
+  network_mode: host
+  cap_drop: [ALL]
+  read_only: true
+
+services:
+  one:
+    <<: *node
+    command: ["15500", "3", "1", "/data"]
+    volumes: [one:/data]
+  two:
+    <<: *node
+    command: ["15500", "3", "2", "/data"]
+    volumes: [two:/data]
+  three:
+    <<: *node
+    command: ["15500", "3", "3", "/data"]
+    volumes: [three:/data]
+
+volumes:
+  one:
+  two:
+  three:

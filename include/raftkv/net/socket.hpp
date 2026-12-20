@@ -1,44 +1,34 @@
-# pragma once 
+#pragma once
 
-# include <cstdint> 
-# include <optional> 
-# include <string> 
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <unistd.h>
+#include <utility>
 
 namespace raftkv::net {
-
-// RALI owner of a socket file descriptor. Movable, non copyable.
-class Socket {
+class Fd {
 public:
-    Socket() = default; 
-    explicit Socket(int fd) : fd_(fd) {}
-    ~Socket();
-
-    Socket(Socket&& other) noexcept;
-    Socket& operator=(Socket&& other) noexcept;
-    Socket(const Socket&) = delete;
-    Socket& operator=(const Socket&) = delete;
+    Fd() = default;
+    explicit Fd(int fd) : fd_(fd) {}
+    ~Fd() {
+        if (valid()) ::close(fd_);
+    }
+    Fd(Fd&& other) noexcept : fd_(std::exchange(other.fd_, -1)) {}
+    Fd& operator=(Fd&& other) noexcept {
+        std::swap(fd_, other.fd_);
+        return *this;
+    }
     int fd() const { return fd_; }
     bool valid() const { return fd_ >= 0; }
-    void close();
 
 private:
     int fd_ = -1;
-
 };
 
-// Create a listening socket bound to `port` on all interfaces.
-Socket listen_on(uint16_t port);
- 
-// Accept one connection. Blocks. Returns an invalid Socket on error.
-Socket accept_on(const Socket& listener);
- 
-// Connect to host:port. Returns an invalid Socket on failure.
-Socket connect_to(const std::string& host, uint16_t port);
- 
-// Length-prefixed framed messaging. These correctly handle partial reads/writes.
-bool send_message(const Socket& sock, const std::string& payload);
-std::optional<std::string> recv_message(const Socket& sock);
- 
-}  // namespace raftkv::net
-
-
+Fd listen_on(uint16_t port);
+Fd dial(uint16_t port);
+Fd connect_to(const std::string& host, uint16_t port);
+bool send_message(const Fd& sock, const std::string& payload);
+std::optional<std::string> recv_message(const Fd& sock);
+} // namespace raftkv::net
