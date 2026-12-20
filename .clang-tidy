@@ -1,0 +1,2 @@
+Checks: '-*,clang-analyzer-*,bugprone-use-after-move,bugprone-dangling-handle,performance-*'
+HeaderFilterRegex: 'include/raftkv/.*'
