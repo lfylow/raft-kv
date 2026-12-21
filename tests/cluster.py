@@ -3,6 +3,7 @@ import concurrent.futures
 import contextlib
 import functools
 from pathlib import Path
+import signal
 import socket
 import struct
 import subprocess
@@ -91,6 +92,10 @@ class Cluster:
         if failed:
             raise RuntimeError(f"unexpected server exit: {failed}")
 
+    def signal(self, sig, *nodes):
+        for i in nodes:
+            self.processes[i].send_signal(sig)
+
     def connect(self, i):
         return socket.create_connection((HOST, self.base + i - 1), 3)
 
@@ -110,6 +115,17 @@ class Cluster:
                 ):
                     return i
         return until(elected)
+
+    def relinquished(self, i):
+        """Without a quorum a leader steps down, then only repeats pre-votes in the same term."""
+        term = self.status(i)["term"]
+        until(lambda: self.status(i)["role"] == "candidate")
+        assert self.call(i, "LEADER") == "0"
+        for cmd in ("SET x rejected", "DEL x", "GET x"):
+            assert self.call(i, cmd) == "ERR not_leader 0"
+        assert self.call(i, "PING") == "PONG"
+        assert self.call(i, "LOCAL b") == "VALUE 19"
+        assert self.status(i)["term"] == term
 
     def converge(self, key, reply):
         def consistent():
@@ -211,10 +227,23 @@ def exercise(c):
     assert c.call(leader, "GET a") == "NIL"
     assert c.call(leader, "GET b") == "VALUE 19"
     history.append(op("GET x"))
+
+    def lose_quorum(value):
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            history.extend(pool.map(lambda cmd: op(cmd, True), [f"SET x {value}", "GET x"]))
+        c.relinquished(leader)
+
+    # Paused peers accept connections but never answer. Attempts alone are not contact.
+    paused = [i for i in c.nodes if i != leader]
+    c.signal(signal.SIGSTOP, *paused)
+    lose_quorum("paused")
+    c.signal(signal.SIGCONT, *paused)
+    leader = c.leader()
+    assert c.call(leader, "GET b") == "VALUE 19"
+    history.append(op("GET x"))
     stopped = [i for i in c.nodes if i != leader]
     c.stop(*stopped, kill=True)
-    with concurrent.futures.ThreadPoolExecutor(2) as pool:
-        history.extend(pool.map(lambda cmd: op(cmd, True), ["SET x uncertain", "GET x"]))
+    lose_quorum("uncertain")
     # Exercise both possible outcomes of an unacknowledged write.
     isolated = leader
     if c.size == 5:
