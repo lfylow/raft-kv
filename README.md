@@ -4,6 +4,8 @@ A C++17 key-value store with a hand-written Raft implementation. Run one, three 
 
 `SET`, `DEL` and **`GET`** all go through the log. This makes an isolated leader unable to serve a successful consistent read. `LOCAL` reads the last applied state on any node and can be stale.
 
+Elections use Pre-Vote and CheckQuorum. An isolated member cannot raise its term and does not depose a healthy leader when it returns. A leader that loses contact with a majority steps down after about 700 ms.
+
 ## Build and run
 
 Use CMake 3.20+, a C++17 compiler and Linux. Tests require GoogleTest and Python 3.9+. On Arch the packages are `cmake gcc gtest python` plus a build tool such as `ninja`. For just the server and CLI, configure with `-DBUILD_TESTING=OFF`.
@@ -36,7 +38,7 @@ $client 127.0.0.1 "$port" GET greeting                # NIL
 python3 tests/cluster.py build 3
 ```
 
-This starts a separate, temporary cluster, confirms a write, kills the leader with SIGKILL and reads from its successor. It brings the former leader back behind the snapshot boundary, checks convergence, restarts the entire cluster and tests loss of quorum. The five-node variant also forces a conflicting uncommitted suffix.
+This starts a separate, temporary cluster, confirms a write, kills the leader with SIGKILL and reads from its successor. It brings the former leader back behind the snapshot boundary, checks convergence, restarts the entire cluster and tests loss of quorum with paused and killed peers. The five-node variant also forces a conflicting uncommitted suffix.
 
 ### Manual configuration
 
@@ -79,6 +81,6 @@ One event loop owns each node. The same [Raft core](src/raft.cpp) runs under an 
 
 This is a local systems project. It assumes trusted peers, fixed membership and disks that honor synchronization. There is no TLS, authentication, automatic client deduplication or protection against simultaneous disk loss. All processes share a machine and its failure domain. The serialized keyspace is limited to 2 MiB. Synchronous disk I/O can delay a node.
 
-A local run covered 27 GoogleTests and three TCP scenarios. A single client on a three-process cluster measured 264 writes/s and 268 consistent reads/s with 128-byte values and durable sync. See the linked methodology for hardware, distributions and test limits.
+A local run covered 39 GoogleTests and three TCP scenarios. A single client on a three-process cluster measured 264 writes/s and 268 consistent reads/s with 128-byte values and durable sync. See the linked methodology for hardware, distributions and test limits.
 
 [MIT license](LICENSE)
