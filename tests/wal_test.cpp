@@ -126,6 +126,45 @@ TEST_F(Storage, CrashBeforeVoteReply) {
     EXPECT_EQ(n.out.back().kind, Kind::Granted);
 }
 
+TEST_F(Storage, OnlyRealElectionsAreDurable) {
+    std::vector<Message> requests;
+    auto precampaign = [&requests](Node& n) {
+        for (int i = 0; i < election_max && n.role() == Role::Follower; ++i)
+            n.tick();
+        ASSERT_EQ(n.role(), Role::PreCandidate);
+        requests = n.out;
+    };
+    auto grant = [](Node& n, const Message& m) {
+        Message r{Kind::PreGranted, m.to, 1, 0};
+        r.stamp = m.stamp;
+        n.receive(r);
+    };
+    {
+        Wal w(path, c);
+        Node n(1, 3, 1, w.recover());
+        const auto length = fs::file_size(file);
+        precampaign(n);
+        w.sync(n.state());
+        EXPECT_EQ(fs::file_size(file), length);
+    }
+    auto old = requests;
+    {
+        Wal w(path, c);
+        Node n(1, 3, 2, w.recover());
+        EXPECT_EQ(n.state().term, 0u);
+        precampaign(n);
+        for (auto& m : old)
+            grant(n, m);
+        EXPECT_EQ(n.role(), Role::PreCandidate);
+        grant(n, requests.at(0));
+        EXPECT_EQ(n.role(), Role::Candidate);
+        w.sync(n.state());
+    }
+    auto s = saved();
+    EXPECT_EQ(s.term, 1u);
+    EXPECT_EQ(s.vote, 1u);
+}
+
 TEST_F(Storage, TornTailAndConflictingReplacement) {
     size_t offset;
     {

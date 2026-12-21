@@ -15,11 +15,13 @@ bool valid_command(const std::string& c) {
 }
 
 Node::Node(Number id, Number size, unsigned seed, State state, Number threshold)
-    : s(std::move(state)), id(id), size(size), threshold(threshold), executed(s.base), rng(seed) {
+    : s(std::move(state)), id(id), size(size), threshold(threshold), executed(s.base), rng(seed),
+      now(rng()) { // A random origin keeps replies from before a restart out of new campaigns.
     Cluster{1, size, id}.validate();
     if (!threshold || threshold > 512 || s.base > s.commit || s.commit > s.last()) throw Invalid();
     match.resize(size + 1);
     next.resize(size + 1);
+    contact.resize(size + 1);
     votes.resize(size + 1);
     reset();
     store.restore(s.snapshot);
@@ -27,35 +29,57 @@ Node::Node(Number id, Number size, unsigned seed, State state, Number threshold)
 }
 
 void Node::reset() {
-    remaining = std::uniform_int_distribution<int>(35, 70)(rng);
+    remaining = std::uniform_int_distribution<int>(election_min, election_max)(rng);
+}
+
+void Node::step_down() {
+    if (rank == Role::Leader) reset();
+    rank = Role::Follower;
+    primary = 0;
+}
+
+bool Node::quorum() const {
+    auto recent = [this](Number t) { return now - t < election_max; };
+    return std::count_if(contact.begin() + 1, contact.end(), recent) > int(size / 2);
 }
 
 void Node::tick() {
+    contact[id] = ++now;
+    // Checked on every tick, so proposals that restart the heartbeat timer cannot postpone it.
+    if (rank == Role::Leader && !quorum()) step_down();
     if (--remaining > 0) return;
     if (rank == Role::Leader)
         broadcast();
     else
-        elect();
+        campaign(Role::PreCandidate);
 }
 
-void Node::elect() {
+void Node::campaign(Role phase) {
     if (s.term == std::numeric_limits<Number>::max()) throw Invalid();
-    ++s.term;
-    rank = Role::Candidate;
+    rank = phase;
     primary = 0;
     reset();
-    s.vote = id;
     std::fill(votes.begin(), votes.end(), false);
     votes[id] = true;
-    for (Number p = 1; p <= size; ++p)
-        if (p != id) out.push_back({Kind::Vote, id, p, s.term, s.last(), s.log.back().term});
+    // Both phases ask about the next term. Only a real election enters it.
+    Message m{Kind::PreVote, id, 0, s.term + 1, s.last(), s.log.back().term};
+    m.stamp = round = now;
+    if (phase == Role::Candidate) {
+        m.kind = Kind::Vote;
+        s.term = m.term;
+        s.vote = id;
+    }
+    for (m.to = 1; m.to <= size; ++m.to)
+        if (m.to != id) out.push_back(m);
     check_votes();
 }
 
 void Node::check_votes() {
     if (std::count(votes.begin(), votes.end(), true) <= int(size / 2)) return;
+    if (rank == Role::PreCandidate) return campaign(Role::Candidate);
     rank = Role::Leader;
     primary = id;
+    std::fill(contact.begin(), contact.end(), now); // Allow one full window to answer.
     std::fill(match.begin(), match.end(), 0);
     std::fill(next.begin(), next.end(), s.last() + 1);
     // Establish a current-term commit even if there is no client traffic.
@@ -73,7 +97,7 @@ bool Node::propose(const std::string& command) {
 }
 
 void Node::broadcast() {
-    remaining = 7;
+    remaining = heartbeat;
     for (Number p = 1; p <= size; ++p)
         if (p != id) replicate(p);
 }
@@ -82,11 +106,12 @@ void Node::replicate(Number peer) {
     Number n = next[peer];
     if (n <= s.base) {
         out.push_back(
-            {Kind::Install, id, peer, s.term, s.base, s.term_at(s.base), 0, {}, s.snapshot});
+            {Kind::Install, id, peer, s.term, s.base, s.term_at(s.base), 0, {}, s.snapshot, now});
         return;
     }
     Message m{Kind::Append, id, peer, s.term, n - 1, s.term_at(n - 1), s.commit};
     auto start = s.log.begin() + (n - s.base);
+    m.stamp = now;
     m.entries.assign(start, start + std::min<size_t>(batch, s.log.end() - start));
     out.push_back(std::move(m));
 }
@@ -132,14 +157,17 @@ void Node::apply() {
     }
 }
 
+void Node::reply(const Message& m, Kind kind, Number index, Number hint) {
+    out.push_back({kind, id, m.from, s.term, index, 0, hint, {}, {}, m.stamp});
+}
+
 void Node::append(const Message& m) {
     if (m.kind == Kind::Install) {
         if (m.index > s.commit) {
             try {
                 store.restore(m.snapshot);
             } catch (const Invalid&) {
-                out.push_back({Kind::Reject, id, m.from, s.term, m.index});
-                return;
+                return reply(m, Kind::Reject, m.index);
             }
             if (m.index <= s.last() && s.term_at(m.index) == m.prior)
                 s.log.erase(s.log.begin(), s.log.begin() + (m.index - s.base));
@@ -149,13 +177,10 @@ void Node::append(const Message& m) {
             s.base = s.commit = executed = m.index;
             s.snapshot = m.snapshot;
         }
-        out.push_back({Kind::Ack, id, m.from, s.term, m.index});
-        return;
+        return reply(m, Kind::Ack, m.index);
     }
-    if (m.index < s.base || m.index > s.last() || s.term_at(m.index) != m.prior) {
-        out.push_back({Kind::Reject, id, m.from, s.term, m.index, 0, s.base});
-        return;
-    }
+    if (m.index < s.base || m.index > s.last() || s.term_at(m.index) != m.prior)
+        return reply(m, Kind::Reject, m.index, s.base);
     Number i = m.index;
     for (const auto& entry : m.entries) {
         ++i;
@@ -172,57 +197,61 @@ void Node::append(const Message& m) {
     // A short batch or heartbeat proves nothing about the follower's remaining suffix.
     s.commit = std::max(s.commit, std::min(i, m.commit));
     apply();
-    out.push_back({Kind::Ack, id, m.from, s.term, i});
+    reply(m, Kind::Ack, i);
 }
 
 void Node::receive(const Message& m) {
     Number p = m.from;
     if (m.to != id || !p || p > size || p == id) return;
+    bool fresh = std::make_pair(m.prior, m.index) >= std::make_pair(s.log.back().term, s.last());
+    if (m.kind == Kind::PreVote) {
+        // Nobody has entered the prospective term yet, so neither adopt it nor record a vote.
+        // A leader is always in contact with itself and refuses too.
+        bool led = primary && now - contact[primary] < election_min;
+        return reply(m, m.term > s.term && fresh && !led ? Kind::PreGranted : Kind::Denied);
+    }
     if (m.term > s.term) {
-        if (rank == Role::Leader) reset();
-        rank = Role::Follower;
+        step_down();
         s.term = m.term;
-        s.vote = primary = 0;
+        s.vote = 0;
     }
     if (m.kind == Kind::Vote) {
-        bool fresh =
-            std::make_pair(m.prior, m.index) >= std::make_pair(s.log.back().term, s.last());
         bool grant = m.term == s.term && (!s.vote || s.vote == p) && fresh;
         if (grant) {
+            rank = Role::Follower; // Abandon a pre-vote that would disrupt this candidate.
             s.vote = p;
             reset();
         }
-        out.push_back({grant ? Kind::Granted : Kind::Denied, id, p, s.term});
+        reply(m, grant ? Kind::Granted : Kind::Denied);
     } else if (m.kind == Kind::Append || m.kind == Kind::Install) {
-        if (m.term < s.term) {
-            out.push_back({Kind::Reject, id, p, s.term, m.index});
-            return;
-        }
+        if (m.term < s.term) return reply(m, Kind::Reject, m.index);
         rank = Role::Follower;
         primary = p;
+        contact[p] = now;
         reset();
         append(m);
-    } else if (m.term == s.term) {
-        if (rank == Role::Candidate && m.kind == Kind::Granted) {
-            votes[p] = true;
-            check_votes();
-        } else if (rank == Role::Leader) {
-            if (m.kind == Kind::Ack && m.index >= match[p] && m.index <= s.last()) {
-                match[p] = m.index;
-                next[p] = m.index + 1;
-                advance();
-                if (next[p] <= s.last()) replicate(p);
-            } else if (m.kind == Kind::Reject && m.index == next[p] - 1) {
-                // A lost ACK can leave our probe behind the follower's snapshot.
-                // Its boundary is a hint only. The next Append must still prove the term.
-                if (m.commit > m.index && m.commit <= s.last())
-                    next[p] = m.commit + 1;
-                else if (m.index > match[p])
-                    --next[p];
-                else
-                    return;
-                replicate(p);
-            }
+    } else if ((rank == Role::PreCandidate && m.kind == Kind::PreGranted && m.stamp == round) ||
+               (rank == Role::Candidate && m.kind == Kind::Granted && m.term == s.term)) {
+        votes[p] = true;
+        check_votes();
+    } else if (rank == Role::Leader && m.term == s.term) {
+        // Credit the time of the request. A late or repeated reply proves nothing newer.
+        contact[p] = std::max(contact[p], m.stamp);
+        if (m.kind == Kind::Ack && m.index >= match[p] && m.index <= s.last()) {
+            match[p] = m.index;
+            next[p] = m.index + 1;
+            advance();
+            if (next[p] <= s.last()) replicate(p);
+        } else if (m.kind == Kind::Reject && m.index == next[p] - 1) {
+            // A lost ACK can leave our probe behind the follower's snapshot.
+            // Its boundary is a hint only. The next Append must still prove the term.
+            if (m.commit > m.index && m.commit <= s.last())
+                next[p] = m.commit + 1;
+            else if (m.index > match[p])
+                --next[p];
+            else
+                return;
+            replicate(p);
         }
     }
 }

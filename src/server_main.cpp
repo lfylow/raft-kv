@@ -26,8 +26,9 @@ enum class Link : uint8_t { Client, Inbound, Outbound };
 struct Connection {
     net::Fd fd;
     Link link;
-    Number peer = 0, term = 0, index = 0, prev = 0;
-    bool election = false, writing = false;
+    Number peer = 0, term = 0, index = 0, prev = 0, stamp = 0;
+    Kind request = Kind::Append;
+    bool writing = false;
     std::string buffer = std::string(4, 0);
     size_t pos = 0;
     Clock::time_point deadline = Clock::now() + 3s;
@@ -113,10 +114,12 @@ class Server {
             }
             busy[p] = true;
             auto& conn = sockets.emplace_back(Connection{std::move(fd), Link::Outbound, p});
-            conn.election = m.kind == Kind::Vote;
+            conn.request = m.kind;
+            conn.stamp = m.stamp;
             conn.prev = m.index;
             conn.index = m.index + m.entries.size();
-            conn.term = m.term;
+            // A reply carries its sender's actual term, which may trail a prospective one.
+            conn.term = m.kind == Kind::PreVote ? 0 : m.term;
             conn.send(encode(m, c));
         }
         node.out.clear();
@@ -127,9 +130,9 @@ class Server {
         auto role = node.role();
         std::ostringstream out;
         out << "id=" << c.id << " role="
-            << (role == Role::Leader      ? "leader"
-                : role == Role::Candidate ? "candidate"
-                                          : "follower")
+            << (role == Role::Leader     ? "leader"
+                : role == Role::Follower ? "follower"
+                                         : "candidate")
             << " leader=" << node.leader() << " term=" << s.term << " commit=" << s.commit
             << " applied=" << node.applied() << " last=" << s.last() << " base=" << s.base;
         if (role == Role::Leader) {
@@ -185,20 +188,23 @@ class Server {
             return false;
         }
         if (conn.link == Link::Inbound) {
-            if (m.kind != Kind::Vote && m.kind != Kind::Append && m.kind != Kind::Install)
+            if (m.kind != Kind::Vote && m.kind != Kind::PreVote && m.kind != Kind::Append &&
+                m.kind != Kind::Install)
                 return false;
             node.receive(m);
             publish(&conn);
             return true;
         }
         if (conn.peer != m.from || m.term < conn.term) return false;
-        if (conn.election) {
-            if (m.kind != Kind::Granted && m.kind != Kind::Denied) return false;
+        if (conn.request == Kind::Vote || conn.request == Kind::PreVote) {
+            auto granted = conn.request == Kind::Vote ? Kind::Granted : Kind::PreGranted;
+            if (m.kind != granted && m.kind != Kind::Denied) return false;
         } else if (!(m.kind == Kind::Ack && m.index == conn.index) &&
                    !(m.kind == Kind::Reject && m.index == conn.prev))
             return false;
         busy[m.from] = down[m.from] = false;
         conn.peer = 0;
+        m.stamp = conn.stamp;
         node.receive(m);
         publish();
         return false;

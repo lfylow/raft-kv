@@ -105,10 +105,11 @@ Message decode(std::string_view frame, Cluster c) {
     Reader r{frame.substr(4, frame.size() - 12)};
     if (r.number() != c.port || r.number() != c.size) throw Invalid();
     auto kind = r.number();
-    if (kind > Number(Kind::Install)) throw Invalid();
+    if (kind > Number(Kind::PreGranted)) throw Invalid();
     Message m{Kind(kind), r.number(), r.number(), r.number(), r.number(), r.number(), r.number()};
-    if (!m.from || m.from > c.size || m.from == c.id || m.to != c.id || !m.term ||
-        m.prior > m.term || m.index >= std::numeric_limits<Number>::max() - batch)
+    if (!m.from || m.from > c.size || m.from == c.id || m.to != c.id ||
+        (!m.term && m.kind != Kind::PreGranted) || m.prior > m.term ||
+        m.index >= std::numeric_limits<Number>::max() - batch)
         throw Invalid();
     m.entries = r.entries(batch, m.prior, m.term);
     m.snapshot = r.bytes(max_snapshot);
@@ -117,9 +118,11 @@ Message decode(std::string_view frame, Cluster c) {
         throw Invalid();
     if (m.kind != Kind::Install && !m.snapshot.empty()) throw Invalid();
     if (m.kind == Kind::Install && !m.index) throw Invalid();
-    if (m.kind == Kind::Append || m.kind == Kind::Install || m.kind == Kind::Vote) {
+    if (m.kind == Kind::Append || m.kind == Kind::Install || m.kind == Kind::Vote ||
+        m.kind == Kind::PreVote) {
         if (bool(m.index) != bool(m.prior)) throw Invalid();
-    } else if (m.prior || ((m.kind == Kind::Granted || m.kind == Kind::Denied) && m.index))
+        if (m.kind == Kind::PreVote && m.prior == m.term) throw Invalid();
+    } else if (m.prior || (m.kind != Kind::Ack && m.kind != Kind::Reject && m.index))
         throw Invalid();
     return m;
 }
